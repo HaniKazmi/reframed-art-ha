@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from datetime import datetime, timedelta, timezone
 import hashlib
 import logging
@@ -45,6 +45,7 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 MAX_DELETE_RETRIES = 5
+MAX_IMAGE_BYTES = 30 * 1024 * 1024
 _TV_PERSONAL_CATEGORY_ID = "MY-C0002"
 _UNSET = object()
 
@@ -86,6 +87,8 @@ class ReframedArtManager:
         self._unsub_resume: Callable[[], None] | None = None
         self._unsub_delete: Callable[[], None] | None = None
         self._prefetch_task: asyncio.Task[None] | None = None
+        self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._stopped: bool = False
         self._prefetched_key: str | None = None
         self._inflight_downloads: dict[str, asyncio.Task[tuple[Path, str]]] = {}
         self._next_rotation_at: datetime | None = None
@@ -192,6 +195,8 @@ class ReframedArtManager:
         return _remove
 
     def _notify(self) -> None:
+        if self._stopped:
+            return
         for cb in list(self._listeners):
             try:
                 cb()
@@ -200,6 +205,7 @@ class ReframedArtManager:
 
     async def async_start(self) -> None:
         """Load persisted playlists/state and arm scheduler + Art Mode listener."""
+        self._stopped = False
         saved = await self._store.async_load()
         if isinstance(saved, dict):
             merged = _default_state(self.default_matte)
@@ -240,9 +246,12 @@ class ReframedArtManager:
             lambda: self._cache_dir.mkdir(parents=True, exist_ok=True)
         )
 
+        watched_entities = list(
+            dict.fromkeys(e for e in (self.art_mode_switch, self.tv_entity) if e)
+        )
         self._unsub_art_mode = async_track_state_change_event(
             self.hass,
-            [self.art_mode_switch],
+            watched_entities,
             self._handle_art_mode_change,
         )
         self._reschedule_timer()
@@ -251,32 +260,77 @@ class ReframedArtManager:
         self._schedule_prefetch()
         self._notify()
 
+    def _create_task(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any] | None:
+        """Spawn a tracked background task unless the manager has been stopped."""
+        if self._stopped:
+            coro.close()
+            return None
+        task = self.hass.async_create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
+
     async def async_stop(self) -> None:
-        """Cancel timers, prefetch tasks, and state listeners."""
+        """Cancel timers, background tasks, downloads, and state listeners."""
+        self._stopped = True
         for attr in ("_unsub_timer", "_unsub_art_mode", "_unsub_resume", "_unsub_delete"):
             unsub = getattr(self, attr, None)
             if unsub:
                 unsub()
                 setattr(self, attr, None)
+        tasks_to_cancel: set[asyncio.Task[Any]] = set()
         if self._prefetch_task and not self._prefetch_task.done():
             self._prefetch_task.cancel()
+            tasks_to_cancel.add(self._prefetch_task)
         self._prefetch_task = None
+        for task in list(self._background_tasks):
+            if not task.done():
+                task.cancel()
+                tasks_to_cancel.add(task)
+        self._background_tasks.clear()
         for task in list(self._inflight_downloads.values()):
             if not task.done():
                 task.cancel()
+                tasks_to_cancel.add(task)
         self._inflight_downloads.clear()
+        if tasks_to_cancel:
+            await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
         self._next_rotation_at = None
 
     async def _async_save(self) -> None:
+        if self._stopped:
+            return
         await self._store.async_save(self._data)
 
     @callback
     def _handle_art_mode_change(self, event: Event) -> None:
-        """React to Art Mode changes: refresh state, drain deletes, catch up overdue."""
+        """React to Art Mode / TV state changes: refresh state, drain deletes, catch up overdue."""
+        if self._stopped:
+            return
+        entity_id = event.data.get("entity_id")
         new_state = event.data.get("new_state")
         old_state = event.data.get("old_state")
-        new_on = bool(new_state and new_state.state == "on")
-        old_on = bool(old_state and old_state.state == "on")
+
+        if entity_id == self.art_mode_switch:
+            new_on = bool(new_state and new_state.state == "on")
+            old_on = bool(old_state and old_state.state == "on")
+        else:
+            # tv_entity changed: drain pending deletes when TV comes online,
+            # and handle Art Mode fallback when no dedicated art_mode_switch exists.
+            tv_came_on = bool(new_state and new_state.state == "on") and not bool(
+                old_state and old_state.state == "on"
+            )
+            if tv_came_on and self._data.get("pending_delete_ids"):
+                self._schedule_background_delete(delay=15.0)
+            if self.hass.states.get(self.art_mode_switch) is not None:
+                return
+            new_on = bool(
+                new_state and new_state.attributes.get("art_mode_status") == "on"
+            )
+            old_on = bool(
+                old_state and old_state.attributes.get("art_mode_status") == "on"
+            )
+
         if new_on != old_on:
             self._notify()
         if not new_on or old_on:
@@ -326,7 +380,7 @@ class ReframedArtManager:
         self._cancel_timers()
         self._next_rotation_at = None
 
-        if not self.slideshow_enabled:
+        if self._stopped or not self.slideshow_enabled:
             return
 
         secs = INTERVALS.get(self.interval, 3600)
@@ -337,22 +391,23 @@ class ReframedArtManager:
     def _on_timer_tick(self, _now: Any) -> None:
         self._unsub_timer = None
         self._cancel_timers()
-        self.hass.async_create_task(self._async_timer_rotate())
+        self._create_task(self._async_timer_rotate())
 
     @callback
     def _on_resume_tick(self, _now: Any) -> None:
         self._unsub_resume = None
         self._cancel_timers()
-        self.hass.async_create_task(self._async_timer_rotate())
+        self._create_task(self._async_timer_rotate())
 
     async def _async_timer_rotate(self) -> None:
         """Execute a scheduled slideshow tick (never wakes TV)."""
         try:
-            if self.slideshow_enabled and self.is_art_mode_on():
+            if not self._stopped and self.slideshow_enabled and self.is_art_mode_on():
                 await self.async_next(wake=False)
         finally:
-            self._reschedule_timer()
-            self._notify()
+            if not self._stopped:
+                self._reschedule_timer()
+                self._notify()
 
     def get_state_payload(self) -> dict[str, Any]:
         """Return full JSON state for the Lovelace frontend."""
@@ -391,7 +446,9 @@ class ReframedArtManager:
 
     async def async_set_shuffle(self, enabled: bool) -> None:
         self._data["shuffle"] = bool(enabled)
+        self._prefetched_key = None
         await self._async_save()
+        self._schedule_prefetch()
         self._notify()
 
     async def async_set_interval(self, interval: str) -> None:
@@ -419,11 +476,27 @@ class ReframedArtManager:
                 )
         return True, None, False
 
+    async def _async_call_tv_service(
+        self,
+        service: str,
+        service_data: dict[str, Any],
+        *,
+        timeout: float = 30.0,
+    ) -> Any:
+        """Call a samsungtv_smart service with a bounded timeout."""
+        async with asyncio.timeout(timeout):
+            return await self.hass.services.async_call(
+                "samsungtv_smart",
+                service,
+                service_data,
+                blocking=True,
+                return_response=True,
+            )
+
     async def _async_apply_matte_to_slot(self, content_id: str, matte_id: str) -> bool:
         """Apply a matte style to an uploaded TV slot; returns True only on success."""
         try:
-            resp = await self.hass.services.async_call(
-                "samsungtv_smart",
+            resp = await self._async_call_tv_service(
                 "art_change_matte",
                 {
                     "entity_id": self.tv_entity,
@@ -431,8 +504,7 @@ class ReframedArtManager:
                     "matte_id": matte_id,
                     "wake": False,
                 },
-                blocking=True,
-                return_response=True,
+                timeout=20.0,
             )
             ok, reason, _ = self._is_tv_service_ok(resp)
             if not ok:
@@ -560,13 +632,14 @@ class ReframedArtManager:
         if r2_key.startswith("wallhaven:"):
             orig = str(item.get("original_url") or "")
             thumb = str(item.get("thumb_url") or orig)
+            preview = str(item.get("preview_url") or orig)
+            allowed = ("https://w.wallhaven.cc/", "https://th.wallhaven.cc/")
             if not orig.startswith("https://w.wallhaven.cc/"):
                 raise ValueError("Invalid Wallhaven artwork URL")
-            if not (
-                thumb.startswith("https://th.wallhaven.cc/")
-                or thumb.startswith("https://w.wallhaven.cc/")
-            ):
+            if not thumb.startswith(allowed):
                 thumb = orig
+            if not preview.startswith(allowed):
+                preview = orig
             page_url = self._sanitize_page_url(
                 str(item.get("page_url") or ""),
                 ("https://wallhaven.cc/", "https://whvn.cc/"),
@@ -581,7 +654,7 @@ class ReframedArtManager:
                 "page_url": page_url,
                 "orientation": "landscape",
                 "thumb_url": thumb,
-                "preview_url": str(item.get("preview_url") or orig),
+                "preview_url": preview,
                 "original_url": orig,
             }
 
@@ -641,15 +714,22 @@ class ReframedArtManager:
         if playlist not in self.playlists:
             raise ValueError(f"Unknown playlist: {playlist}")
         target = self.playlists[playlist]
-        before = len(target)
+        removed_indices = [i for i, x in enumerate(target) if x["r2_key"] == r2_key]
+        if not removed_indices:
+            return False
         self.playlists[playlist] = [x for x in target if x["r2_key"] != r2_key]
-        changed = len(self.playlists[playlist]) != before
-        if changed:
-            if playlist == self.active_playlist:
-                self._trim_tv_pool()
-            await self._async_save()
-            self._notify()
-        return changed
+        if playlist == self.active_playlist:
+            cur_idx = self._data.get("current_index", -1)
+            if cur_idx >= 0:
+                shift = sum(1 for i in removed_indices if i <= cur_idx)
+                self._data["current_index"] = max(-1, cur_idx - shift)
+            if self._prefetched_key == r2_key or not self.shuffle:
+                self._prefetched_key = None
+            self._trim_tv_pool()
+            self._schedule_prefetch()
+        await self._async_save()
+        self._notify()
+        return True
 
     async def async_clear_playlist(self, playlist: str) -> None:
         if playlist not in self.playlists:
@@ -673,6 +753,9 @@ class ReframedArtManager:
         new_idx = idx + (-1 if direction < 0 else 1)
         if 0 <= new_idx < len(target):
             target[idx], target[new_idx] = target[new_idx], target[idx]
+            if playlist == self.active_playlist:
+                self._prefetched_key = None
+                self._schedule_prefetch()
             await self._async_save()
             self._notify()
 
@@ -687,11 +770,21 @@ class ReframedArtManager:
 
         task = self.hass.async_create_task(self._async_download_to_cache(artwork))
         self._inflight_downloads[r2_key] = task
-        try:
-            return await asyncio.shield(task)
-        finally:
-            if self._inflight_downloads.get(r2_key) is task:
+
+        def _cleanup(done_task: asyncio.Task[tuple[Path, str]]) -> None:
+            if self._inflight_downloads.get(r2_key) is done_task:
                 self._inflight_downloads.pop(r2_key, None)
+            if not done_task.cancelled():
+                exc = done_task.exception()
+                if exc is not None:
+                    _LOGGER.debug(
+                        "Reframed Art background download failed for %s: %s",
+                        r2_key,
+                        exc,
+                    )
+
+        task.add_done_callback(_cleanup)
+        return await asyncio.shield(task)
 
     async def _async_download_to_cache(self, artwork: dict[str, Any]) -> tuple[Path, str]:
         """Perform the actual cached lookup or atomic download."""
@@ -702,9 +795,15 @@ class ReframedArtManager:
         def _find_cached() -> tuple[Path, str] | None:
             for cand_ext, cand_type in ((".jpg", "jpg"), (".png", "png")):
                 cand_path = self._cache_dir / f"{digest}{cand_ext}"
-                if cand_path.exists():
-                    cand_path.touch()
+                try:
+                    st = cand_path.stat()
+                    if st.st_size < 4096:
+                        cand_path.unlink(missing_ok=True)
+                        continue
+                    os.utime(cand_path, None)
                     return cand_path, cand_type
+                except FileNotFoundError:
+                    continue
             return None
 
         cached_hit = await self.hass.async_add_executor_job(_find_cached)
@@ -729,11 +828,28 @@ class ReframedArtManager:
                         headers={"User-Agent": "HomeAssistant/ReframedArt"},
                     ) as resp:
                         resp.raise_for_status()
-                        data = await resp.read()
+                        cl_header = resp.headers.get("Content-Length")
+                        if cl_header is not None:
+                            try:
+                                if int(cl_header) > MAX_IMAGE_BYTES:
+                                    raise ValueError(
+                                        f"Artwork exceeds {MAX_IMAGE_BYTES // (1024 * 1024)} MB limit"
+                                    )
+                            except ValueError as err:
+                                if "limit" in str(err):
+                                    raise
+                        buf = bytearray()
+                        async for chunk in resp.content.iter_chunked(65536):
+                            buf.extend(chunk)
+                            if len(buf) > MAX_IMAGE_BYTES:
+                                raise ValueError(
+                                    f"Artwork exceeds {MAX_IMAGE_BYTES // (1024 * 1024)} MB limit"
+                                )
+                        data = bytes(buf)
                         chosen_url = candidate
                         chosen_ct = (resp.headers.get("Content-Type") or "").lower()
                         break
-            except (TimeoutError, ClientError) as err:
+            except (TimeoutError, ClientError, ValueError) as err:
                 last_err = err
                 continue
 
@@ -770,12 +886,17 @@ class ReframedArtManager:
                         os.unlink(tmp_path)
                     except OSError:
                         pass
-            files = sorted(
-                [p for p in self._cache_dir.iterdir() if p.suffix in (".jpg", ".png")],
-                key=lambda p: p.stat().st_mtime,
-            )
-            while len(files) > CACHE_MAX_FILES:
-                victim = files.pop(0)
+            entries: list[tuple[float, Path]] = []
+            for p in self._cache_dir.iterdir():
+                if p.suffix not in (".jpg", ".png"):
+                    continue
+                try:
+                    entries.append((p.stat().st_mtime, p))
+                except FileNotFoundError:
+                    continue
+            entries.sort(key=lambda item: item[0])
+            while len(entries) > CACHE_MAX_FILES:
+                _, victim = entries.pop(0)
                 try:
                     victim.unlink(missing_ok=True)
                 except OSError:
@@ -791,7 +912,9 @@ class ReframedArtManager:
         return str(tv_entry_id) if tv_entry_id else None
 
     def _is_tv_online(self) -> bool:
-        """Return True when the target Samsung TV entity is currently on."""
+        """Return True when the target Samsung TV entity is on or in Art Mode."""
+        if self.is_art_mode_on():
+            return True
         tv_state = self.hass.states.get(self.tv_entity)
         return tv_state is not None and tv_state.state == "on"
 
@@ -832,15 +955,13 @@ class ReframedArtManager:
         if not self._is_tv_online():
             return None
         try:
-            resp = await self.hass.services.async_call(
-                "samsungtv_smart",
+            resp = await self._async_call_tv_service(
                 "art_available",
                 {
                     "entity_id": self.tv_entity,
                     "category_id": _TV_PERSONAL_CATEGORY_ID,
                 },
-                blocking=True,
-                return_response=True,
+                timeout=20.0,
             )
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug(
@@ -888,12 +1009,10 @@ class ReframedArtManager:
 
             failure_detail: Any = None
             try:
-                resp = await self.hass.services.async_call(
-                    "samsungtv_smart",
+                resp = await self._async_call_tv_service(
                     "art_delete",
                     {"entity_id": self.tv_entity, "content_id": cid},
-                    blocking=True,
-                    return_response=True,
+                    timeout=20.0,
                 )
                 payload = resp.get(self.tv_entity) if isinstance(resp, dict) else resp
                 if isinstance(payload, dict) and payload.get("success"):
@@ -989,6 +1108,11 @@ class ReframedArtManager:
     async def async_cleanup_managed_slot(self) -> dict[str, Any]:
         """Manually delete all managed TV cache slots currently stored on the TV."""
         async with self._rotate_lock:
+            if not self._is_tv_online():
+                return {
+                    "skipped": True,
+                    "reason": "TV is offline — turn TV on or enter Art Mode to clear slots",
+                }
             to_delete: list[str] = list(self._data.get("pending_delete_ids", []))
             for meta in self.managed_slots.values():
                 if meta.get("content_id"):
@@ -996,23 +1120,37 @@ class ReframedArtManager:
             if self._data.get("managed_content_id"):
                 to_delete.append(str(self._data["managed_content_id"]))
             to_delete = list(dict.fromkeys(to_delete))
+            batch_set = set(to_delete)
             remaining = await self._async_delete_tv_slots(to_delete)
-            rem_set = set(remaining)
-            self._data["pending_delete_ids"] = remaining
+            if self._stopped:
+                return {"skipped": True, "reason": "Integration stopped"}
+            # Merge any IDs queued concurrently during the delete await
+            newly_queued = [
+                cid
+                for cid in self._data.get("pending_delete_ids", [])
+                if cid and cid not in batch_set
+            ]
+            merged_pending = list(dict.fromkeys(remaining + newly_queued))
+            merged_set = set(merged_pending)
+            self._data["pending_delete_ids"] = merged_pending
             self._delete_retry_counts = {
-                k: v for k, v in self._delete_retry_counts.items() if k in rem_set
+                k: v for k, v in self._delete_retry_counts.items() if k in merged_set
             }
-            self._data["managed_slots"] = {
-                r2: meta
-                for r2, meta in self.managed_slots.items()
-                if meta.get("content_id") in rem_set
-            }
-            if self._data.get("managed_content_id") not in rem_set:
-                self._data["managed_content_id"] = None
-                self._data["current_artwork"] = None
+            # Clear managed pool entries so remaining slots can be drained in background
+            self._data["managed_slots"] = {}
+            self._data["managed_content_id"] = None
+            self._data["current_artwork"] = None
             await self._async_save()
             self._notify()
-            return {"deleted": len(to_delete) - len(remaining), "remaining": remaining}
+            if merged_pending and self._is_tv_online():
+                self._schedule_background_delete(delay=30.0)
+            deleted = len(to_delete) - len(remaining)
+            res: dict[str, Any] = {"deleted": deleted, "remaining": remaining}
+            if remaining:
+                res["error"] = (
+                    f"Deleted {deleted} slot(s); {len(remaining)} could not be deleted and will retry"
+                )
+            return res
 
     @callback
     def _schedule_background_delete(self, delay: float = 25.0) -> None:
@@ -1020,23 +1158,27 @@ class ReframedArtManager:
         if self._unsub_delete:
             self._unsub_delete()
             self._unsub_delete = None
+        if self._stopped:
+            return
 
         @callback
         def _fire(_now: Any) -> None:
             self._unsub_delete = None
-            self.hass.async_create_task(self._async_drain_pending_deletes())
+            self._create_task(self._async_drain_pending_deletes())
 
         self._unsub_delete = async_call_later(self.hass, delay, _fire)
 
     async def _async_drain_pending_deletes(self) -> None:
         """Delete queued old managed TV slots in the background when TV is reachable."""
-        if not self._is_tv_online():
+        if self._stopped or not self._is_tv_online():
             # Wait until TV wakes / enters Art Mode rather than burning timeouts
             return
         if self._rotate_lock.locked():
             self._schedule_background_delete(delay=10.0)
             return
         async with self._rotate_lock:
+            if self._stopped:
+                return
             protected = {
                 str(meta["content_id"])
                 for meta in self.managed_slots.values()
@@ -1044,24 +1186,43 @@ class ReframedArtManager:
             }
             if self._data.get("managed_content_id"):
                 protected.add(str(self._data["managed_content_id"]))
-            to_delete = [
-                cid
-                for cid in self._data.get("pending_delete_ids", [])
-                if cid and cid not in protected
-            ]
+            to_delete = list(
+                dict.fromkeys(
+                    cid
+                    for cid in self._data.get("pending_delete_ids", [])
+                    if cid and cid not in protected
+                )
+            )
             if not to_delete:
                 self._data["pending_delete_ids"] = []
                 self._delete_retry_counts.clear()
                 await self._async_save()
                 return
-            remaining = await self._async_delete_tv_slots(list(dict.fromkeys(to_delete)))
-            self._data["pending_delete_ids"] = remaining
+            batch_set = set(to_delete)
+            remaining = await self._async_delete_tv_slots(to_delete)
+            if self._stopped:
+                return
+            current_protected = {
+                str(meta["content_id"])
+                for meta in self.managed_slots.values()
+                if meta.get("content_id")
+            }
+            if self._data.get("managed_content_id"):
+                current_protected.add(str(self._data["managed_content_id"]))
+            newly_queued = [
+                cid
+                for cid in self._data.get("pending_delete_ids", [])
+                if cid and cid not in batch_set and cid not in current_protected
+            ]
+            merged_pending = list(dict.fromkeys(remaining + newly_queued))
+            merged_set = set(merged_pending)
+            self._data["pending_delete_ids"] = merged_pending
             self._delete_retry_counts = {
-                k: v for k, v in self._delete_retry_counts.items() if k in remaining
+                k: v for k, v in self._delete_retry_counts.items() if k in merged_set
             }
             await self._async_save()
             self._notify()
-            if remaining and self._is_tv_online():
+            if merged_pending and self._is_tv_online():
                 self._schedule_background_delete(delay=60.0)
 
     def _pick_next_index(self, items: list[dict[str, Any]], *, use_prefetched: bool = False) -> int:
@@ -1076,12 +1237,21 @@ class ReframedArtManager:
         if self.shuffle:
             candidates = [i for i, x in enumerate(items) if x["r2_key"] != current_r2]
             return random.choice(candidates or [0])
+        if current_r2:
+            cur_pos = next(
+                (i for i, x in enumerate(items) if x["r2_key"] == current_r2),
+                None,
+            )
+            if cur_pos is not None:
+                return (cur_pos + 1) % len(items)
         cur_idx = self._data.get("current_index", -1)
         return (cur_idx + 1) % len(items)
 
     @callback
     def _schedule_prefetch(self) -> None:
         """Pre-download the next artwork in the active playlist into local cache."""
+        if self._stopped:
+            return
         items = self.playlists.get(self.active_playlist, [])
         if not items:
             self._prefetched_key = None
@@ -1106,10 +1276,12 @@ class ReframedArtManager:
             except Exception as err:  # noqa: BLE001
                 _LOGGER.debug("Reframed Art prefetch skipped for %s: %s", next_art.get("r2_key"), err)
 
-        self._prefetch_task = self.hass.async_create_task(_prefetch())
+        self._prefetch_task = self._create_task(_prefetch())
 
     async def async_next(self, *, wake: bool = False) -> dict[str, Any]:
         """Advance the active playlist by one artwork."""
+        if self._rotate_lock.locked():
+            return {"skipped": True, "reason": "Another artwork swap is in progress"}
         items = self.playlists.get(self.active_playlist, [])
         if not items:
             self._last_error = f"Playlist '{self.active_playlist}' is empty"
@@ -1122,7 +1294,7 @@ class ReframedArtManager:
         result = await self.async_show_artwork(
             artwork, wake=wake, playlist_index=next_idx
         )
-        if result.get("success"):
+        if result.get("success") and not self._stopped:
             if self.slideshow_enabled:
                 self._reschedule_timer()
             self._notify()
@@ -1142,6 +1314,8 @@ class ReframedArtManager:
             return {"skipped": True, "reason": "Another artwork swap is in progress"}
 
         async with self._rotate_lock:
+            if self._stopped:
+                return {"skipped": True, "reason": "Integration stopped"}
             if not wake and not self.is_art_mode_on():
                 return {"skipped": True, "reason": "TV is not in Art Mode"}
 
@@ -1154,8 +1328,7 @@ class ReframedArtManager:
                 cached_slot = self.managed_slots.get(r2_key)
                 if cached_slot and cached_slot.get("content_id"):
                     cached_id = str(cached_slot["content_id"])
-                    sel_resp = await self.hass.services.async_call(
-                        "samsungtv_smart",
+                    sel_resp = await self._async_call_tv_service(
                         "art_select_image",
                         {
                             "entity_id": self.tv_entity,
@@ -1163,8 +1336,7 @@ class ReframedArtManager:
                             "show": True,
                             "wake": wake,
                         },
-                        blocking=True,
-                        return_response=True,
+                        timeout=30.0,
                     )
                     sel_payload = (
                         sel_resp.get(self.tv_entity)
@@ -1217,8 +1389,7 @@ class ReframedArtManager:
                     return {"skipped": True, "reason": "TV left Art Mode during download"}
 
                 # 1. Upload the new artwork to a managed MY_* TV cache slot
-                upload_resp = await self.hass.services.async_call(
-                    "samsungtv_smart",
+                upload_resp = await self._async_call_tv_service(
                     "art_upload",
                     {
                         "entity_id": self.tv_entity,
@@ -1227,8 +1398,7 @@ class ReframedArtManager:
                         "file_type": file_type,
                         "show": False,
                     },
-                    blocking=True,
-                    return_response=True,
+                    timeout=60.0,
                 )
                 payload = (
                     upload_resp.get(self.tv_entity)
@@ -1277,8 +1447,7 @@ class ReframedArtManager:
                     return {"skipped": True, "reason": "TV left Art Mode during upload"}
 
                 # 2. Display the new artwork on the TV
-                sel_resp = await self.hass.services.async_call(
-                    "samsungtv_smart",
+                sel_resp = await self._async_call_tv_service(
                     "art_select_image",
                     {
                         "entity_id": self.tv_entity,
@@ -1286,8 +1455,7 @@ class ReframedArtManager:
                         "show": True,
                         "wake": wake,
                     },
-                    blocking=True,
-                    return_response=True,
+                    timeout=30.0,
                 )
                 sel_ok, sel_reason, sel_skipped = self._is_tv_service_ok(sel_resp)
 
@@ -1346,4 +1514,5 @@ class ReframedArtManager:
                 return {"error": str(err)}
             finally:
                 self._busy = False
-                self._notify()
+                if not self._stopped:
+                    self._notify()

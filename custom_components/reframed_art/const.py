@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 DOMAIN = "reframed_art"
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
 STORAGE_KEY = "reframed_art"
 STORAGE_VERSION = 1

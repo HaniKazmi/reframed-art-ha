@@ -20,7 +20,7 @@ _LOGGER = logging.getLogger(__name__)
 async def _async_register_frontend(hass: HomeAssistant) -> None:
     """Serve reframed-art-card.js and register/update it as a Lovelace module resource."""
     js_file = Path(__file__).parent / "www" / CARD_FILENAME
-    if not js_file.exists():
+    if not await hass.async_add_executor_job(js_file.exists):
         _LOGGER.warning("Reframed Art card JS not found at %s", js_file)
         return
 
@@ -32,7 +32,11 @@ async def _async_register_frontend(hass: HomeAssistant) -> None:
         try:
             lovelace_data = hass.data.get("lovelace")
             resources = getattr(lovelace_data, "resources", None)
-            if resources is None:
+            if (
+                resources is None
+                or not hasattr(resources, "async_create_item")
+                or not hasattr(resources, "async_update_item")
+            ):
                 return
             await resources.async_get_info()
             existing = list(resources.async_items())

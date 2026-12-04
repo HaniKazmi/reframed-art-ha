@@ -88,11 +88,12 @@ class ReframedArtControlsCard extends HTMLElement {
     super();
     this.attachShadow({ mode: "open" });
     this._state = null;
-    this._busyLocal = false;
+    this._pendingPosts = 0;
     this._msg = "";
     this._loaded = false;
     this._lastSensorSig = "";
     this._stateSeq = 0;
+    this._postSeq = 0;
     this._clockTimer = null;
   }
 
@@ -111,7 +112,7 @@ class ReframedArtControlsCard extends HTMLElement {
     if (this._clockTimer) return;
     this._clockTimer = setInterval(() => {
       if (this._state?.slideshow_enabled && this._state?.tv_art_mode_on && this._state?.next_rotation_at) {
-        this._updateView();
+        this._updateSubtitle();
       }
     }, 30000);
   }
@@ -175,27 +176,27 @@ class ReframedArtControlsCard extends HTMLElement {
 
   async _post(endpoint, body) {
     if (!this._hass) return;
-    const seq = ++this._stateSeq;
-    this._busyLocal = true;
+    const postSeq = ++this._postSeq;
+    this._stateSeq++;
+    this._pendingPosts += 1;
     this._msg = "";
     this._updateView();
     try {
       const res = await apiFetch(this._hass, endpoint, { method: "POST", body });
-      if (seq !== this._stateSeq) return;
-      this._state = res.state || res;
+      if (postSeq === this._postSeq) {
+        this._stateSeq++;
+        this._state = res.state || res;
+      }
       if (res.result?.error) {
         this._msg = res.result.error;
       } else if (res.result?.skipped) {
         this._msg = res.result.reason || "Skipped";
       }
     } catch (err) {
-      if (seq !== this._stateSeq) return;
       this._msg = err.message;
     } finally {
-      if (seq === this._stateSeq) {
-        this._busyLocal = false;
-        this._updateView();
-      }
+      this._pendingPosts = Math.max(0, this._pendingPosts - 1);
+      this._updateView();
     }
   }
 
@@ -398,12 +399,12 @@ class ReframedArtControlsCard extends HTMLElement {
     });
   }
 
-  _updateView() {
-    const $ = (id) => this.shadowRoot.getElementById(id);
+  _updateSubtitle() {
+    const subEl = this.shadowRoot?.getElementById("sub");
     const s = this._state;
-    if (!s) return;
+    if (!subEl || !s) return;
 
-    const busy = this._busyLocal || s.is_busy;
+    const busy = this._pendingPosts > 0 || s.is_busy;
     const activePl = s.active_playlist;
     const count = (s.playlists?.[activePl] || []).length;
     const cur = s.current_artwork;
@@ -419,18 +420,38 @@ class ReframedArtControlsCard extends HTMLElement {
       : "Paused";
 
     if (cur?.thumb_url) {
-      $("thumb").innerHTML = `<img src="${esc(cur.thumb_url)}" alt="">`;
-      $("title").textContent = cur.title || this._config.title;
-      $("sub").textContent = `${cur.artist || ""}${
+      subEl.textContent = `${cur.artist || ""}${
         cur.artist ? " · " : ""
       }${statusLabel}${busy ? " · Updating…" : ""}`;
     } else {
-      $("thumb").innerHTML = `<ha-icon icon="mdi:palette-swatch"></ha-icon>`;
-      $("title").textContent = this._config.title;
-      $("sub").textContent = `${count} ${count === 1 ? "artwork" : "artworks"} in ${activePl} · ${
+      subEl.textContent = `${count} ${count === 1 ? "artwork" : "artworks"} in ${activePl} · ${
         activelyRunning ? `Every ${statusLabel}` : statusLabel
       }${busy ? " · Updating…" : ""}`;
     }
+  }
+
+  _updateView() {
+    const $ = (id) => this.shadowRoot.getElementById(id);
+    const s = this._state;
+    if (!s) return;
+
+    const busy = this._pendingPosts > 0 || s.is_busy;
+    const activePl = s.active_playlist;
+    const count = (s.playlists?.[activePl] || []).length;
+    const cur = s.current_artwork;
+    const enabled = Boolean(s.slideshow_enabled);
+    const artOn = Boolean(s.tv_art_mode_on);
+    const activelyRunning = enabled && artOn;
+    const pausedByTv = enabled && !artOn;
+
+    if (cur?.thumb_url) {
+      $("thumb").innerHTML = `<img src="${esc(cur.thumb_url)}" alt="">`;
+      $("title").textContent = cur.title || this._config.title;
+    } else {
+      $("thumb").innerHTML = `<ha-icon icon="mdi:palette-swatch"></ha-icon>`;
+      $("title").textContent = this._config.title;
+    }
+    this._updateSubtitle();
 
     const plSel = $("pl");
     const names = Object.keys(s.playlists || {});
@@ -509,7 +530,7 @@ class ReframedArtCard extends HTMLElement {
     this._fahQuery = "";
     this._fahPage = 1;
     this._loading = false;
-    this._busy = false;
+    this._pendingPosts = 0;
     this._toast = "";
     this._toastIsErr = false;
     this._lightbox = null; // artwork object
@@ -519,6 +540,7 @@ class ReframedArtCard extends HTMLElement {
     this._lastSensorSig = "";
     this._reqSeq = 0;
     this._stateSeq = 0;
+    this._postSeq = 0;
     this._dialogResolve = null;
     this._clockTimer = null;
     this._onKeyDown = (e) => {
@@ -658,13 +680,16 @@ class ReframedArtCard extends HTMLElement {
 
   async _post(endpoint, body, successMsg = "") {
     if (!this._hass) return null;
-    const seq = ++this._stateSeq;
-    this._busy = true;
+    const postSeq = ++this._postSeq;
+    this._stateSeq++;
+    this._pendingPosts += 1;
     this._renderHeader();
     try {
       const res = await apiFetch(this._hass, endpoint, { method: "POST", body });
-      if (seq !== this._stateSeq) return res;
-      this._state = res.state || res;
+      if (postSeq === this._postSeq) {
+        this._stateSeq++;
+        this._state = res.state || res;
+      }
       if (res.result?.error) {
         this._showToast(res.result.error, true);
       } else if (res.result?.skipped) {
@@ -672,20 +697,19 @@ class ReframedArtCard extends HTMLElement {
       } else if (successMsg) {
         this._showToast(successMsg, false);
       }
-      this._renderHeader();
-      this._renderTabs();
-      if (this._tab === "playlist") this._renderContent();
-      else this._syncSelectionBadges();
-      if (this._lightbox) this._renderLightbox();
+      if (postSeq === this._postSeq) {
+        this._renderTabs();
+        if (this._tab === "playlist") this._renderContent();
+        else this._syncSelectionBadges();
+        if (this._lightbox) this._renderLightbox();
+      }
       return res;
     } catch (err) {
-      if (seq === this._stateSeq) this._showToast(err.message, true);
+      this._showToast(err.message, true);
       return null;
     } finally {
-      if (seq === this._stateSeq) {
-        this._busy = false;
-        this._renderHeader();
-      }
+      this._pendingPosts = Math.max(0, this._pendingPosts - 1);
+      this._renderHeader();
     }
   }
 
@@ -1481,7 +1505,7 @@ class ReframedArtCard extends HTMLElement {
       return;
     }
 
-    const busy = this._busy || s.is_busy;
+    const busy = this._pendingPosts > 0 || s.is_busy;
     const plNames = Object.keys(s.playlists || {});
     const activePl = s.active_playlist;
     const activeCount = (s.playlists?.[activePl] || []).length;

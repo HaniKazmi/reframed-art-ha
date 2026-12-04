@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import logging
 import re
 import time
@@ -43,15 +44,42 @@ _TILE_RE = re.compile(
     re.S,
 )
 
-# Regex matching Next.js RSC artwork payload entries
-_RSC_ART_RE = re.compile(
-    r'\{\\?"id\\?":\\?"(?P<id>[^"\\]+)\\?",'
-    r'\\?"r2Key\\?":\\?"(?P<r2>originals/[^"\\]+)\\?"'
-    r'(?:,\\?"cfImageId\\?":\\?"[^"\\]*\\?")?'
-    r',\\?"alt\\?":\\?"(?P<alt>[^"\\]*)\\?"'
-    r',\\?"href\\?":\\?"(?P<href>/[^"\\]+)\\?"'
-    r'(?:,\\?"orientation\\?":\\?"(?P<orient>[^"\\]+)\\?")?',
+# Regexes matching Next.js RSC artwork payload entries (both JS-escaped \" and raw ")
+_JSON_STR = r'(?:[^"\\]|\\.)*'
+_RSC_ESC_STR = r'(?:[^"\\]|\\\\\\\\|\\\\\\"|\\\\[^"\\]|\\[^"\\])*'
+
+
+def _compile_rsc_art_re(quote: str, val: str) -> re.Pattern[str]:
+    return re.compile(
+        rf'\{{{quote}id{quote}:{quote}(?P<id>{val}){quote},'
+        rf'{quote}r2Key{quote}:{quote}(?P<r2>originals/{val}){quote}'
+        rf'(?:,{quote}cfImageId{quote}:{quote}{val}{quote})?'
+        rf',{quote}alt{quote}:{quote}(?P<alt>{val}){quote}'
+        rf',{quote}href{quote}:{quote}(?P<href>/{val}){quote}'
+        rf'(?:,{quote}orientation{quote}:{quote}(?P<orient>{val}){quote})?'
+    )
+
+
+_RSC_ART_RES: tuple[tuple[re.Pattern[str], bool], ...] = (
+    (_compile_rsc_art_re(r'\\"', _RSC_ESC_STR), True),
+    (_compile_rsc_art_re(r'"', _JSON_STR), False),
 )
+
+
+def _decode_rsc_str(raw: str, js_escaped: bool) -> str:
+    """Decode JSON/RSC escape sequences without corrupting UTF-8."""
+    val = raw
+    if "\\" in val:
+        try:
+            val = json.loads(f'"{val}"')
+        except json.JSONDecodeError:
+            pass
+        if js_escaped and "\\" in val:
+            try:
+                val = json.loads(f'"{val}"')
+            except json.JSONDecodeError:
+                pass
+    return html.unescape(val)
 
 _SITEMAP_LOC_RE = re.compile(r"<loc>(https://www\.reframed\.gallery/([^<]+))</loc>")
 _ORIG_URL_RE = re.compile(r'originals/[^"\\<>\s)]+\.(?:jpg|jpeg|png)', re.I)
@@ -228,6 +256,9 @@ class ReframedCatalog:
                     }
                 )
             items.sort(key=lambda x: x["name"].lower())
+            if not items:
+                _LOGGER.warning("Reframed collections scrape returned 0 items; skipping cache")
+                return items
             return self._cache_set(key, items)
 
     async def async_get_artists(self, force: bool = False) -> list[dict[str, Any]]:
@@ -263,6 +294,9 @@ class ReframedCatalog:
                     }
                 )
             items.sort(key=lambda x: x["name"].lower())
+            if not items:
+                _LOGGER.warning("Reframed artists scrape returned 0 items; skipping cache")
+                return items
             return self._cache_set(key, items)
 
     async def async_get_page_artworks(
@@ -290,9 +324,15 @@ class ReframedCatalog:
                 if all_items is None:
                     text = await self._fetch_text(f"{BASE_URL}{norm_path}")
                     all_items = self._parse_artworks_from_html(text)
-                    self._cache_set(cache_key, all_items)
-                    for art in all_items:
-                        self._art_cache_put(art.get("href") or "", art)
+                    if all_items:
+                        self._cache_set(cache_key, all_items)
+                        for art in all_items:
+                            self._art_cache_put(art.get("href") or "", art)
+                    else:
+                        _LOGGER.warning(
+                            "Reframed page scrape for %s returned 0 artworks; skipping cache",
+                            norm_path,
+                        )
 
         if include_portrait:
             return list(all_items)
@@ -308,38 +348,29 @@ class ReframedCatalog:
         items: list[dict[str, Any]] = []
         seen_r2: set[str] = set()
 
-        for m in _RSC_ART_RE.finditer(text):
-            r2 = html.unescape(m.group("r2"))
-            # Decode unicode escapes if double-escaped inside RSC string
-            if "\\u" in r2:
-                try:
-                    r2 = r2.encode("utf-8").decode("unicode_escape")
-                except UnicodeDecodeError:
-                    pass
-            clean_r2 = urllib.parse.unquote(r2).lstrip("/")
-            if clean_r2 in seen_r2:
-                continue
-            seen_r2.add(clean_r2)
+        for pattern, js_escaped in _RSC_ART_RES:
+            for m in pattern.finditer(text):
+                r2 = _decode_rsc_str(m.group("r2"), js_escaped)
+                clean_r2 = urllib.parse.unquote(r2).lstrip("/")
+                if clean_r2 in seen_r2:
+                    continue
+                seen_r2.add(clean_r2)
 
-            alt = html.unescape(m.group("alt") or "")
-            if "\\u" in alt:
-                try:
-                    alt = alt.encode("utf-8").decode("unicode_escape")
-                except UnicodeDecodeError:
-                    pass
-            href = m.group("href") or ""
-            orient = m.group("orient") or (
-                "portrait" if "- portrait -" in clean_r2.lower() else "landscape"
-            )
-            items.append(
-                _normalize_artwork(
-                    art_id=m.group("id"),
-                    r2_key=clean_r2,
-                    alt=alt,
-                    href=href,
-                    orientation=orient,
+                alt = _decode_rsc_str(m.group("alt") or "", js_escaped)
+                href = _decode_rsc_str(m.group("href") or "", js_escaped)
+                art_id = _decode_rsc_str(m.group("id") or "", js_escaped)
+                orient = _decode_rsc_str(m.group("orient") or "", js_escaped) or (
+                    "portrait" if "- portrait -" in clean_r2.lower() else "landscape"
                 )
-            )
+                items.append(
+                    _normalize_artwork(
+                        art_id=art_id,
+                        r2_key=clean_r2,
+                        alt=alt,
+                        href=href,
+                        orientation=orient,
+                    )
+                )
 
         if items:
             return items
@@ -386,6 +417,9 @@ class ReframedCatalog:
                         "search_blob": f"{artist_slug} {work_slug}".replace("-", " ").lower(),
                     }
                 )
+            if not entries:
+                _LOGGER.warning("Reframed sitemap scrape returned 0 entries; skipping cache")
+                return entries
             return self._cache_set(key, entries)
 
     async def _async_resolve_artwork_page(self, href: str) -> dict[str, Any] | None:
@@ -459,14 +493,14 @@ class ReframedCatalog:
                 if len(matched_arts) >= limit:
                     break
 
-        # Resolve remaining matches from sitemap concurrently
+        # Resolve remaining matches from sitemap concurrently (refill if portraits drop out)
         if len(matched_arts) < limit:
-            candidates = [
+            all_candidates = [
                 e["href"]
                 for e in sitemap
                 if e["href"] not in seen_hrefs
                 and all(t in e["search_blob"] for t in tokens)
-            ][: max(0, limit - len(matched_arts))]
+            ]
 
             sem = asyncio.Semaphore(8)
 
@@ -474,10 +508,17 @@ class ReframedCatalog:
                 async with sem:
                     return await self._async_resolve_artwork_page(href)
 
-            resolved = await asyncio.gather(*(_fetch_one(h) for h in candidates))
-            for art in resolved:
-                if art is not None:
-                    matched_arts.append(art)
+            cursor = 0
+            for _ in range(3):
+                needed = limit - len(matched_arts)
+                if needed <= 0 or cursor >= len(all_candidates):
+                    break
+                batch = all_candidates[cursor : cursor + needed]
+                cursor += len(batch)
+                resolved = await asyncio.gather(*(_fetch_one(h) for h in batch))
+                for art in resolved:
+                    if art is not None:
+                        matched_arts.append(art)
 
         return {
             "collections": matched_cols,

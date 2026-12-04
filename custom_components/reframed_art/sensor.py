@@ -39,7 +39,8 @@ class ReframedCurrentSensor(ReframedArtEntity, SensorEntity):
             return "Idle"
         title = art.get("title") or "Untitled"
         artist = art.get("artist") or ""
-        return f"{title} — {artist}" if artist else title
+        val = f"{title} — {artist}" if artist else title
+        return val if len(val) <= 255 else f"{val[:254]}…"
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
