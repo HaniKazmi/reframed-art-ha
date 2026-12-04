@@ -1,0 +1,30 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Reframed Art Slideshow",
+        "description": "Connect Reframed Gallery to your Samsung TV via SamsungTV Smart.",
+        "data": {
+          "tv_entity": "Samsung TV media_player entity",
+          "art_mode_switch": "Art Mode switch entity",
+          "default_matte": "Default matte style"
+        }
+      }
+    },
+    "abort": {
+      "single_instance_allowed": "Reframed Art is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Reframed Art Options",
+        "data": {
+          "tv_entity": "Samsung TV media_player entity",
+          "art_mode_switch": "Art Mode switch entity",
+          "default_matte": "Default matte style"
+        }
+      }
+    }
+  }
+}

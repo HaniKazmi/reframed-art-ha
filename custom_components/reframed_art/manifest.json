@@ -1,0 +1,20 @@
+{
+  "domain": "reframed_art",
+  "name": "Reframed Art",
+  "after_dependencies": [
+    "samsungtv_smart"
+  ],
+  "codeowners": [
+    "@HaniKazmi"
+  ],
+  "config_flow": true,
+  "dependencies": [
+    "http"
+  ],
+  "documentation": "https://github.com/HaniKazmi/reframed-art-ha",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/HaniKazmi/reframed-art-ha/issues",
+  "requirements": [],
+  "single_config_entry": true,
+  "version": "1.3.0"
+}
